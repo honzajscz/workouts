@@ -4,7 +4,7 @@
    ========================================================= */
 "use strict";
 
-const APP_VERSION = "1.10.3";
+const APP_VERSION = "1.11.0";
 const STORAGE_KEY = "trenink-tracker.v1";
 const EXPORT_APP_ID = "trenink-tracker";
 
@@ -544,6 +544,7 @@ function duck() {
 }
 
 function speechBusy() {
+  if (voicePlaying()) return true;
   try { return "speechSynthesis" in window && (speechSynthesis.speaking || speechSynthesis.pending); }
   catch { return false; }
 }
@@ -564,6 +565,185 @@ function speak(text) {
 
 function speakable(label) {
   return String(label || "").replace(/\+/g, " plus ").replace(/,/g, " celá ");
+}
+
+/* ---------------- hlas z nahrávek ---------------- */
+/* Hlášení jsou předem namluvená (Piper TTS při nasazení, viz tools/voice)
+   a hrají přes Web Audio stejně jako pípání. Díky tomu se dají naplánovat
+   dopředu na hodiny audio kontextu a zazní i na pozadí nebo se zamčeným
+   displejem (speechSynthesis Chrome na Androidu na pozadí neumí).
+   Hlášení = pár krátkých vět (klipů), každý klip má soubor voice/<hash>.mp3.
+   Když nějaký klip chybí (lokální vývoj, nový cvik), mluví speechSynthesis. */
+
+const VOICE_DIR = "voice/";
+const VOICE_GAP = 0.12;            // pauza mezi klipy jednoho hlášení (s)
+const VOICE_AFTER_CUE = { work: 0.5, rest: 0.6, done: 0.95 };   // hlas až po pípnutí
+const PHRASE_DONE = ["Trénink hotový. Dobrá práce!"];
+const PHRASE_YOGA_DONE = ["Sestava hotová. Namasté!"];
+
+function voiceHash(text) {         // FNV-1a 32 bit → název souboru
+  let h = 0x811c9dc5;
+  for (const ch of String(text).normalize("NFC")) {
+    h ^= ch.codePointAt(0);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+function phraseStep(st) {
+  const parts = [`${st.name}.`, `Série ${st.setIdx + 1} z ${st.setTotal}.`];
+  if (st.label) parts.push(`Cíl ${speakable(st.label)}.`);
+  return parts;
+}
+
+function phraseRest(next) {
+  return ["Pauza.", `Potom ${next.name}, série ${next.setIdx + 1}.`];
+}
+
+function phraseYoga(it) {
+  let text = it.name + ".";
+  if (it.reps) text += ` ${it.reps.replace(/×/g, " krát ").replace(/B/g, " bhastriky").replace(/·/g, ",")}.`;
+  if (it.circ) text += ` Pak ${circSpeak(it.circ)}.`;
+  return [text.replace(/\s+/g, " ").replace(/ ([,.])/g, "$1")];
+}
+
+/* Všechny věty, které appka může říct – z nich se generují nahrávky. */
+function voiceCatalog() {
+  const out = new Set([...PHRASE_DONE, ...PHRASE_YOGA_DONE, "Pauza."]);
+  for (const day of PLAN.days) {
+    let maxSets = {};
+    for (let w = 1; w <= PLAN.weeks; w++) {
+      const targets = targetsFor(day.id, w);
+      for (const ex of day.exercises) {
+        const t = targets[ex.id];
+        maxSets[ex.id] = Math.max(maxSets[ex.id] || 0, t.labels.length, ex.sets || 0);
+        t.labels.forEach((l, i) => {
+          if (l) phraseStep({ name: ex.name, setIdx: i, setTotal: t.labels.length, label: decorate(ex, l) })
+            .forEach(p => out.add(p));
+        });
+      }
+    }
+    for (const ex of day.exercises) {
+      const T = maxSets[ex.id];
+      for (let total = 1; total <= T; total++) {
+        for (let i = 0; i < total; i++) {
+          phraseStep({ name: ex.name, setIdx: i, setTotal: total }).forEach(p => out.add(p));
+          phraseRest({ name: ex.name, setIdx: i }).forEach(p => out.add(p));
+        }
+      }
+    }
+  }
+  if (typeof YOGA !== "undefined") yogaItems().forEach(it => phraseYoga(it).forEach(p => out.add(p)));
+  return [...out];
+}
+
+let voiceIndex = null;             // Set hashů, které mají nahrávku
+let voiceIndexLoad = null;
+const voiceBufs = new Map();       // text → AudioBuffer
+const voiceLoads = new Map();      // text → Promise
+let voiceNodes = [];               // hrající/naplánované klipy [{o, a, e}]
+let sayToken = 0;
+
+function loadVoiceIndex() {
+  if (!voiceIndexLoad) {
+    voiceIndexLoad = fetch(VOICE_DIR + "index.json")
+      .then(r => r.ok ? r.json() : null)
+      .then(j => { voiceIndex = new Set((j && j.clips) || []); })
+      .catch(() => { voiceIndex = new Set(); voiceIndexLoad = null; });
+  }
+  return voiceIndexLoad;
+}
+
+function decodeAudio(buf) {
+  return new Promise((resolve, reject) => {
+    // starší Safari zná jen variantu s callbacky
+    const p = audioCtx.decodeAudioData(buf, resolve, reject);
+    if (p && p.then) p.then(resolve, reject);
+  });
+}
+
+function loadClip(text) {
+  if (voiceBufs.has(text)) return Promise.resolve(true);
+  if (!audioCtx || !voiceIndex || !voiceIndex.has(voiceHash(text))) return Promise.resolve(false);
+  if (!voiceLoads.has(text)) {
+    voiceLoads.set(text, fetch(VOICE_DIR + voiceHash(text) + ".mp3")
+      .then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+      .then(decodeAudio)
+      .then(b => { voiceBufs.set(text, b); return true; })
+      .catch(() => false)
+      .finally(() => voiceLoads.delete(text)));
+  }
+  return voiceLoads.get(text);
+}
+
+// stáhne a připraví klipy; vrací true, když jsou všechny k dispozici
+async function preloadVoice(parts) {
+  await loadVoiceIndex();
+  const ok = await Promise.all([...new Set(parts)].map(loadClip));
+  return ok.every(Boolean);
+}
+
+function voiceReady(parts) {
+  return !!audioCtx && parts.every(p => voiceBufs.has(p));
+}
+
+/* Naplánuje klipy za sebou od času `at` (hodiny audio kontextu). */
+function scheduleVoice(parts, at) {
+  const nodes = [];
+  let t = at;
+  for (const p of parts) {
+    const buf = voiceBufs.get(p);
+    if (!buf) continue;
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(audioCtx.destination);
+    src.start(t);
+    nodes.push({ o: src, a: t, e: t + buf.duration });
+    t += buf.duration + VOICE_GAP;
+  }
+  voiceNodes = voiceNodes.filter(n => n.e > audioCtx.currentTime).concat(nodes);
+  return nodes;
+}
+
+// all = false: utne jen právě hrající hlášení, naplánovaná nechá
+function stopVoice(all = true) {
+  const now = audioCtx ? audioCtx.currentTime : 0;
+  const keep = [];
+  for (const n of voiceNodes) {
+    if (!all && n.a > now) { keep.push(n); continue; }
+    try { n.o.stop(); } catch { /* ignore */ }
+    try { n.o.disconnect(); } catch { /* ignore */ }
+  }
+  voiceNodes = keep;
+  try { if ("speechSynthesis" in window) speechSynthesis.cancel(); } catch { /* ignore */ }
+}
+
+function voicePlaying() {
+  if (!audioCtx) return false;
+  const now = audioCtx.currentTime;
+  return voiceNodes.some(n => n.a <= now && now < n.e);
+}
+
+/* Řekne hlášení hned: nahrávkou, a když není po ruce (do 1,5 s), syntézou. */
+function say(parts) {
+  if (!store.settings.voice) return;
+  const token = ++sayToken;
+  const go = () => {
+    if (token !== sayToken || !store.settings.voice) return;
+    stopVoice(false);
+    if (voiceReady(parts)) {
+      resumeAudio();
+      duck();
+      scheduleVoice(parts, audioCtx.currentTime + 0.05);
+    } else {
+      speak(parts.join(" "));
+    }
+  };
+  if (voiceReady(parts)) { go(); return; }
+  let done = false;
+  const once = () => { if (!done) { done = true; go(); } };
+  preloadVoice(parts).then(once);
+  setTimeout(once, 1500);
 }
 
 /* Udržovací tón: 25 Hz těsně nad prahem ticha – neslyšitelný, ale prohlížeč
@@ -668,6 +848,7 @@ const CUE_AHEAD = 180000;   // ms dopředu
 let cueNodes = [];          // naplánované oscilátory [{o, a}]
 let cueCursor = null;       // první fáze, která ještě není naplánovaná {idx, phase, start, end}
 let cueSync = null;         // {ctx, wall} – stav obou hodin při naplánování
+const cueVoiced = new Set(); // fáze ("idx:phase" / "done"), jejichž hlášení je naplánované
 
 function clearCues() {
   const now = audioCtx ? audioCtx.currentTime : 0;
@@ -679,12 +860,15 @@ function clearCues() {
   cueNodes = [];
   cueCursor = null;
   cueSync = null;
+  cueVoiced.clear();
+  voiceNodes = voiceNodes.filter(n => n.a <= now);
 }
 
 // zruší naplánované pípání a naplánuje ho znovu podle aktuálního stavu
 function resetCues() {
   clearCues();
-  if (!guided || guided.paused || guided.finished || !store.settings.sound || !audioCtx) return;
+  if (!guided || guided.paused || guided.finished || !audioCtx) return;
+  if (!store.settings.sound && !store.settings.voice) return;
   cueSync = { ctx: audioCtx.currentTime, wall: Date.now() };
   cueCursor = { idx: guided.idx, phase: guided.phase, start: guided.endsAt - guided.dur * 1000, end: guided.endsAt };
   topUpCues();
@@ -695,12 +879,25 @@ function topUpCues() {
   const now = Date.now();
   const at = wall => cueSync.ctx + (wall - cueSync.wall) / 1000;
   const add = (name, t) => { if (t >= now - 50) cueNodes.push(...playCue(name, at(t))); };
+  // hlášení fáze hned po pípnutí, když jsou nahrávky připravené
+  const addVoice = (nx, t) => {
+    if (!store.settings.voice || t < now - 50) return;
+    const parts = !nx ? PHRASE_DONE
+      : nx.phase === "rest" ? phraseRest(guided.steps[nx.idx + 1])
+      : phraseStep(guided.steps[nx.idx]);
+    if (!voiceReady(parts)) return;
+    const key = nx ? `${nx.idx}:${nx.phase}` : "done";
+    const lead = VOICE_AFTER_CUE[nx ? nx.phase : "done"];
+    cueNodes.push(...scheduleVoice(parts, at(t) + (store.settings.sound ? lead : 0.05)));
+    cueVoiced.add(key);
+  };
   cueNodes = cueNodes.filter(n => n.a > audioCtx.currentTime - 2);
   while (cueCursor && cueCursor.start < now + CUE_AHEAD) {
     const { idx, phase, start, end } = cueCursor;
     for (let k = 3; k >= 1; k--) if (end - k * 1000 > start + 500) add("tick", end - k * 1000);
     const nx = guidedNextPhase(idx, phase);
     add(nx ? nx.phase : "done", end);
+    addVoice(nx, end);
     cueCursor = nx && { idx: nx.idx, phase: nx.phase, start: end, end: end + nx.dur * 1000 };
   }
 }
@@ -733,10 +930,23 @@ function startGuided(sid) {
   soundWork();
   resetCues();
   announceStep();
+  preloadGuidedVoice();
   askNotifPermission();
   updateGuidedNotif(true);
   location.hash = "#/guided/" + sid;
   render();
+}
+
+// nahrávky celého tréninku dopředu, ať se dají plánovat i na pozadí
+function preloadGuidedVoice() {
+  if (!guided || !store.settings.voice) return;
+  const g = guided;
+  const parts = [...PHRASE_DONE];
+  g.steps.forEach((st, i) => {
+    parts.push(...phraseStep(st));
+    if (i + 1 < g.steps.length) parts.push(...phraseRest(g.steps[i + 1]));
+  });
+  preloadVoice(parts).then(() => { if (guided === g && !g.finished && !g.paused) resetCues(); });
 }
 
 function stopGuided() {
@@ -746,24 +956,18 @@ function stopGuided() {
   guided = null;
   if (guidedInterval) { clearInterval(guidedInterval); guidedInterval = null; }
   releaseWake();
-  try { if ("speechSynthesis" in window) speechSynthesis.cancel(); } catch { /* ignore */ }
+  sayToken++;
+  stopVoice();
   renderTimer();
 }
 
 function announceStep() {
-  const st = guided.steps[guided.idx];
-  let text = `${st.name}. Série ${st.setIdx + 1} z ${st.setTotal}.`;
-  if (st.label) text += ` Cíl ${speakable(st.label)}.`;
-  speak(text);
+  say(phraseStep(guided.steps[guided.idx]));
 }
 
 function announcePhase() {
-  if (guided.phase === "rest") {
-    const next = guided.steps[guided.idx + 1];
-    speak(`Pauza. Potom ${next.name}, série ${next.setIdx + 1}.`);
-  } else {
-    announceStep();
-  }
+  if (guided.phase === "rest") say(phraseRest(guided.steps[guided.idx + 1]));
+  else announceStep();
 }
 
 function guidedTick() {
@@ -819,19 +1023,21 @@ function advanceGuided(auto) {
 
   if (!nx) {
     guided.finished = true;
-    if (scheduled) { cueNodes = []; cueCursor = null; cueSync = null; }   // naplánovaná fanfára dohraje
+    const voicedDone = scheduled && cueVoiced.has("done");
+    if (scheduled) { cueNodes = []; cueCursor = null; cueSync = null; cueVoiced.clear(); }   // naplánovaná fanfára dohraje
     else { clearCues(); playCue("done"); }
     vibrate(CUE_VIBES.done);
-    speak("Trénink hotový. Dobrá práce!");
+    if (!voicedDone) say(PHRASE_DONE);
     stopKeepAlive();
     releaseWake();
     updateGuidedNotif(true);
     render();
     return;
   }
+  const voiced = scheduled && cueVoiced.has(`${guided.idx}:${guided.phase}`);
   if (!scheduled) { playCue(guided.phase); resetCues(); }
   vibrate(CUE_VIBES[guided.phase]);
-  announcePhase();
+  if (!voiced) announcePhase();
   updateGuidedNotif(true);
   render();
 }
@@ -2183,7 +2389,10 @@ document.addEventListener("click", e => {
     }
     case "toggle-voice": {
       store.settings.voice = !store.settings.voice;
-      if (!store.settings.voice) { try { speechSynthesis.cancel(); } catch { /* ignore */ } }
+      sayToken++;
+      stopVoice();
+      if (store.settings.voice) { ensureAudio(); preloadGuidedVoice(); }
+      resetCues();
       saveStore();
       render();
       break;
@@ -2299,6 +2508,7 @@ if (navigator.storage && navigator.storage.persist) {
 window.addEventListener("hashchange", render);
 if (!location.hash) location.replace("#/");
 render();
+loadVoiceIndex();
 
 /* =========================================================
    Hormonální jóga – vlastní záložka a vlastní historie
@@ -2369,10 +2579,9 @@ function announceYoga(y) {
   const items = yogaItems();
   const it = items[y.step];
   if (!it) return;
-  let text = it.name + ".";
-  if (it.reps) text += ` ${it.reps.replace(/×/g, " krát ").replace(/B/g, "bhastriky")}.`;
-  if (it.circ) text += ` Pak ${circSpeak(it.circ)}.`;
-  speak(text);
+  say(phraseYoga(it));
+  // zbytek sestavy dopředu, ať další hlášení naběhnou hned
+  if (store.settings.voice) preloadVoice(items.flatMap(phraseYoga).concat(PHRASE_YOGA_DONE));
 }
 
 function setYogaStep(sid, i) {
@@ -2402,7 +2611,7 @@ function yogaNext(sid) {
   ensureAudio();
   if (y.step >= items.length - 1) {
     soundDone();
-    speak("Sestava hotová. Namasté!");
+    say(PHRASE_YOGA_DONE);
     touchYoga(y);
     render();
     return;

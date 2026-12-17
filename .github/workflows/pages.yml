@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - claude/training-app-github-pages-3q1qrd
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -13,20 +14,51 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Hlasová hlášení řízeného tréninku a jógy se namluví hlasem Piper TTS
+      # (viz tools/voice). Hotové nahrávky se drží v cache, nově se namlouvají
+      # jen změněné věty.
+      - name: Seznam vět k namluvení
+        run: node tools/voice/phrases.mjs > _phrases.json
+
+      - name: Cache nahrávek
+        uses: actions/cache@v4
+        with:
+          path: |
+            .voice-cache
+            .piper
+          key: voice-jirka-${{ hashFiles('_phrases.json', 'tools/voice/synth.py') }}
+          restore-keys: voice-jirka-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Namluvení hlášení
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          pip install piper-tts==1.9.2
+          [ -f .piper/cs_CZ-jirka-medium.onnx ] || python -m piper_tts.download_voices cs_CZ-jirka-medium --download-dir .piper
+          python tools/voice/synth.py _phrases.json .piper/cs_CZ-jirka-medium.onnx .voice-cache
+
+      - name: Sestavení webu
+        run: |
+          mkdir _site
+          rsync -a --exclude .git --exclude .github --exclude tools --exclude .piper \
+            --exclude .voice-cache --exclude _phrases.json --exclude _site ./ _site/
+          cp -r .voice-cache _site/voice
+
       - name: Nastavení Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
         with:
           enablement: true
@@ -34,8 +66,23 @@ jobs:
       - name: Upload statických souborů
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
+      - name: Nahrávky ke kontrole
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice
+          path: _site/voice
+          retention-days: 7
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4

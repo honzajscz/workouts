@@ -4,7 +4,7 @@
    GitHub Pages posílá soubory s max-age=600, proto se mezipaměť prohlížeče
    obchází (jinak by se nová verze projevila až po 10 minutách).
    Při změně souborů zvyš číslo verze, ať se stará cache uklidí. */
-const CACHE = "trenink-v19";
+const CACHE = "trenink-v20";
 
 const ASSETS = [
   "./",
@@ -46,10 +46,33 @@ const ASSETS = [
 self.addEventListener("install", event => {
   event.waitUntil(
     caches.open(CACHE)
-      .then(cache => cache.addAll(ASSETS.map(u => new Request(u, { cache: "reload" }))))
+      .then(cache => cache.addAll(ASSETS.map(u => new Request(u, { cache: "reload" })))
+        .then(() => cacheVoice(cache)))
       .then(() => self.skipWaiting())
   );
 });
+
+/* Namluvená hlášení (voice/*.mp3) se stáhnou dopředu, ať hlas funguje i offline.
+   Nahrávky se mezi verzemi skoro nemění, proto se berou z předchozí cache
+   a ze sítě se stahují jen nové. Chyba (třeba lokální vývoj bez nahrávek)
+   instalaci nezastaví. */
+async function cacheVoice(cache) {
+  try {
+    const res = await fetch("./voice/index.json", { cache: "reload" });
+    if (!res.ok) return;
+    await cache.put("./voice/index.json", res.clone());
+    const { clips = [] } = await res.json();
+    const urls = clips.map(h => `./voice/${h}.mp3`);
+    for (let i = 0; i < urls.length; i += 8) {
+      await Promise.all(urls.slice(i, i + 8).map(async u => {
+        const old = await caches.match(u);
+        if (old) return cache.put(u, old);
+        const r = await fetch(u);
+        if (r.ok) await cache.put(u, r);
+      }));
+    }
+  } catch { /* hlas pak poběží ze sítě nebo přes syntézu */ }
+}
 
 // Při aktivaci se mažou jen vlastní staré cache ("trenink-*"). Na stejné doméně
 // (honzajscz.github.io) můžou běžet i jiné appky s vlastní cache a té se nesmí sahat.
