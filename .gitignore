@@ -1,0 +1,6 @@
+/voice/
+.voice-cache/
+.piper/
+_phrases.json
+_site/
+__pycache__/
